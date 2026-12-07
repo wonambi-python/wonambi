@@ -948,8 +948,9 @@ def _ray_normalize(power, periods, included):
         if not len(selected):
             continue
         scale = std(selected, ddof=1) if len(selected) > 1 else 0.
+        # MATLAB normalize returns NaN for zero-variance periods.
         if scale == 0:
-            scale = 1.
+            continue
         result[start:end][valid] = maximum((selected - mean(selected)) / scale, 0)
     return result
 
@@ -959,6 +960,7 @@ def _ray_threshold(dat, s_freq, duration, threshold, onset, reset, delay,
     """Select peaks then extend to onset/reset, without close-event merging."""
     _, properties = find_peaks(dat, height=threshold, plateau_size=(1, None))
     candidates = properties['left_edges']  # MATLAB uses the first plateau point.
+    candidates = candidates[dat[candidates] > threshold]  # Strict MinPeakHeight.
     priority = argsort(-dat[candidates], kind='mergesort')
     distance = int(floor(delay * s_freq + .5))
     available = ones(len(candidates), dtype=bool)
