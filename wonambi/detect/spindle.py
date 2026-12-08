@@ -1,14 +1,18 @@
 """Module to detect spindles.
 """
 from logging import getLogger
+from numbers import Integral
 from numpy import (absolute, arange, argmax, argmin, around, asarray, 
                    concatenate, cos, diff, exp, empty, histogram, 
                    hstack, insert, invert, isnan, log10, logical_and, mean, median, 
                    nan, ones, percentile, pi, ptp, real, sqrt, square, std, 
                    sum, vstack, where, zeros)
+from numpy import (allclose, argsort, bool_, flatnonzero, floor, full,
+                   isfinite, isinf, maximum, nanargmax, searchsorted)
 from numpy.fft import rfftfreq
+from scipy.ndimage import convolve1d
 from scipy.ndimage.filters import gaussian_filter
-from scipy.signal import (argrelmax, butter, cheby2, filtfilt, 
+from scipy.signal import (argrelmax, butter, cheby2, filtfilt, find_peaks,
                           fftconvolve, hilbert, periodogram, remez, 
                           sosfiltfilt, spectrogram, tukey)
 from scipy.fftpack import next_fast_len
@@ -23,6 +27,7 @@ from ..graphoelement import Spindles
 lg = getLogger(__name__)
 MAX_FREQUENCY_OF_INTEREST = 50
 MAX_DURATION = 10
+RAY_REFERENCE_COMMIT = '1204f5f43150623f46904f539be420f54bbeee1e'
 
 
 class DetectSpindle:
@@ -61,6 +66,9 @@ class DetectSpindle:
     Notes
     -----
     See individual detect_* functions for other attribute descriptions.
+    Ray2015 follows the author's current V3 code, including normalization per
+    supplied stage period. For this method min_interval is peak spacing, not
+    an automatic close-event merge; see detect_Ray2015 for input/mask semantics.
     """
     def __init__(self, method='Moelle2011', frequency=None, duration=None,
                  merge=False):
@@ -140,21 +148,15 @@ class DetectSpindle:
         elif method == 'Ray2015':
             if self.frequency is None:
                 self.frequency = (11, 16)
-            self.duration = (.49, None)
-            self.cdemod = {'freq': mean(self.frequency)}
-            self.det_butter = {'freq': (0.3, 35),
-                               'order': 4}
-            self.det_low_butter = {'freq': 5,
-                                   'order': 4}
-            self.min_interval = 0.25 # they only start looking again after .25s
-            self.smooth = {'dur': 2 / self.cdemod['freq'],
-                           'win': 'triangle'}
-            self.zscore = {'dur': 60,
-                           'step': None,
-                           'pcl_range': None}
-            self.det_thresh = 2.33
+            self.duration = (0.5, 3)
+            self.cdemod = {'freq': mean(self.frequency),
+                           'bandwidth': self.frequency[1] - self.frequency[0],
+                           'order': 4}
+            self.min_interval = 0.25  # Minimum peak distance; no gap merging.
+            self.det_thresh = 2.3
             self.sel_thresh = 0.1
-        
+            self.reset_thresh = None  # None uses sel_thresh for both boundaries.
+
         elif method == 'Lacourse2018':
             if self.frequency is None:
                 self.frequency = (11, 16)
@@ -250,7 +252,8 @@ class DetectSpindle:
                 ''.format(self.method, self.frequency[0], self.frequency[1],
                           self.duration[0], self.duration[1]))
 
-    def __call__(self, data, parent=None):
+    def __call__(self, data, parent=None, *, stage_periods=None,
+                 included=None, initial_event_start=None):
         """Detect spindles on the data.
 
         Parameters
@@ -260,11 +263,32 @@ class DetectSpindle:
         parent : QWidget
             for use with GUI, as parent widget for the progress bar
 
+        stage_periods : sequence of (int, int), optional
+            Ray2015 only: contiguous selected stage periods, as sorted,
+            nonoverlapping zero-based half-open sample ranges in the supplied
+            continuous data. Defaults to one period covering the input.
+        included : ndarray of bool or dict of ndarray, optional
+            Ray2015 only: sample mask applied after filtering. A dict maps each
+            channel name to its mask; an array applies to every channel. Defaults
+            to all samples inside stage_periods.
+        initial_event_start : int, optional
+            Ray2015 only: final original annotation onset in samples, for the
+            author's initial duplicate-marker check. See detect_Ray2015.
+
         Returns
         -------
         instance of graphoelement.Spindles
             description of the detected spindles
         """
+        if self.method != 'Ray2015' and any(option is not None for option in
+                (stage_periods, included, initial_event_start)):
+            raise ValueError('Stage periods and inclusion masks are supported '
+                             'only for Ray2015')
+        if isinstance(included, dict):
+            missing = set(data.axis['chan'][0]) - set(included)
+            if missing:
+                raise ValueError('Missing Ray2015 inclusion masks for: ' +
+                                 ', '.join(sorted(missing)))
         if parent is not None:
             progress = QProgressDialog('Finding spindles', 'Abort', 
                                        0, data.number_of('chan')[0], parent)
@@ -285,7 +309,8 @@ class DetectSpindle:
             lg.info('Detecting spindles on channel %s', chan)
             time = hstack(data.axis['time'])
             dat_orig = hstack(data(chan=chan))
-            dat_orig = dat_orig - dat_orig.mean() # demean
+            if self.method != 'Ray2015':
+                dat_orig = dat_orig - dat_orig.mean() # demean
 
             if self.method == 'Ferrarelli2007':
                 sp_in_chan, values, density = detect_Ferrarelli2007(dat_orig,
@@ -315,10 +340,13 @@ class DetectSpindle:
                                                                 time, self)
                 
             elif self.method == 'Ray2015':
-                sp_in_chan, values, density = detect_Ray2015(dat_orig,
-                                                            data.s_freq,
-                                                            time, self)
-                
+                channel_mask = (included[chan] if isinstance(included, dict)
+                                else included)
+                sp_in_chan, values, density = detect_Ray2015(
+                    dat_orig, data.s_freq, time, self,
+                    stage_periods=stage_periods, included=channel_mask,
+                    initial_event_start=initial_event_start)
+
             elif self.method == 'Lacourse2018':
                 sp_in_chan, values, density = detect_Lacourse2018(dat_orig,
                                                                   data.s_freq,
@@ -729,82 +757,238 @@ def detect_Martin2013(dat_orig, s_freq, time, opts):
     return sp_in_chan, values, density
 
 
-def detect_Ray2015(dat_orig, s_freq, time, opts):
-    """Spindle detection based on Ray et al., 2015
-    
+def detect_Ray2015(dat_orig, s_freq, time, opts, *, stage_periods=None,
+                   included=None, initial_event_start=None):
+    """Detect spindles using the author's current Ray V3 implementation.
+
     Parameters
     ----------
-    dat_orig : ndarray (dtype='float')
-        vector with the data for one channel
+    dat_orig : ndarray
+        One uninterrupted channel in the original signal units. No broadband
+        prefilter or demeaning is added by this method.
     s_freq : float
-        sampling frequency
-    time : ndarray (dtype='float')
-        vector with the time points for each sample
-    opts : instance of 'DetectSpindle'
-        'cdemod' : dict
-            parameters for 'cdemod' (complex demodulation)
-        'det_butter' : dict
-            parameters for 'butter',
-        'det_low_butter' : dict
-            parameters for 'low_butter',
-        'smooth' : dict
-            parameters for 'smooth'
-        'zscore' : dict
-            parameters for 'moving_zscore'
-        'det_thresh' : float
-            detection threshold
-        'sel_thresh' : nan
-            selection threshold
+        Sampling frequency in Hz.
+    time : ndarray
+        Continuous sample timestamps in seconds, matching ``dat_orig``.
+    opts : DetectSpindle
+        Ray2015 configuration. ``cdemod`` contains ``freq``, ``bandwidth`` and
+        ``order``. ``det_thresh`` is the peak threshold; ``sel_thresh`` is the
+        onset/reset threshold unless ``reset_thresh`` is explicitly supplied.
+        ``min_interval`` is the minimum peak distance, not a gap-merge rule.
+    stage_periods : sequence of (int, int), optional
+        Sorted, nonoverlapping, zero-based half-open sample ranges. Supply each
+        contiguous selected sleep-stage period separately, including adjacent
+        periods of different stages. Artefacts do not split these periods.
+        Omission treats the supplied signal as one period; stages cannot be
+        inferred from ChanTime alone. An empty sequence selects no samples.
+    included : ndarray of bool, optional
+        Sample mask for normalization and detection, applied AFTER filtering.
+        Samples outside ``stage_periods`` are also excluded. Defaults to True.
+    initial_event_start : int, optional
+        Zero-based onset of the final original annotation, solely to reproduce
+        the MATLAB code's initial duplicate-marker check. None omits that check.
 
     Returns
     -------
     list of dict
-        list of detected spindles
+        Spindles using Wonambi's existing event/summary conventions.
     dict
-        'det_value_lo' with detection value, 'det_value_hi' is nan,
-        'sel_value' is nan (for consistency with other methods)
+        Effective thresholds, reference identity and normalization population.
     float
-        spindle density, per 30-s epoch
+        Events per 30 seconds of included samples inside the selected periods.
+
+    Notes
+    -----
+    This directly updates Ray2015 to the author's V3 code, which changed from
+    moving 60-second normalization to sleep-period normalization in March 2023.
+    It is not a claim of equivalence to every detail of the 2015 article.
+    Independent MATLAB numerical/event parity remains pending.
+
+    The complex-demodulation low-pass uses bandwidth / sampling_frequency,
+    exactly as written in the MATLAB source, not bandwidth / Nyquist. Filtering
+    precedes masking. Raw NaNs are temporarily zeroed for filtering, following
+    the reference; the caller must mask them if they should be excluded from
+    normalization. Infinite raw values are rejected.
+
+    Masking is not a whole-event overlap veto: native onset/reset searches can
+    span masked intervals. Such events are retained, and their detection-summary
+    metrics can be NaN. No extra boundary guard, event clipping or close-event
+    merging is imposed. Any additional rejection belongs to the caller.
+
+    Existing Wonambi event statistics are retained; the author's separate EEGLAB
+    amplitude/area/frequency characterization is not reproduced. ``end`` is the
+    last included sample timestamp, while ``dur`` uses the half-open duration,
+    as for other Wonambi detectors. The author's shifted peak-metadata index is
+    not copied: ``peak_time`` denotes an actual maximum inside the event.
 
     References
     ----------
-    Ray, L. B. et al. Front. Hum. Neurosci. 9-16 (2015).
+    Ray et al. (2015), doi:10.3389/fnhum.2015.00507.
+    Stuart Fogel, Stephane Sockeel and collaborators, detect_spindles V3:
+    https://github.com/stuartfogel/detect_spindles
+    Pinned commit: 1204f5f43150623f46904f539be420f54bbeee1e.
     """
-    dat_det = transform_signal(dat_orig, s_freq, 'butter', opts.det_butter)
-    dat_det = transform_signal(dat_det, s_freq, 'cdemod', opts.cdemod)
-    dat_det = transform_signal(dat_det, s_freq, 'low_butter', 
-                               opts.det_low_butter)
-    dat_det = transform_signal(dat_det, s_freq, 'smooth', opts.smooth)
-    dat_det = transform_signal(dat_det, s_freq, 'abs_complex')
-    dat_det = transform_signal(dat_det, s_freq, 'moving_zscore', opts.zscore)
-    
-    det_value = opts.det_thresh
-    sel_value = opts.sel_thresh
-    
-    events = detect_events(dat_det, 'above_thresh', det_value)
-    
-    if events is not None:
-        events = _merge_close(dat_det, events, time, opts.tolerance)
-        events = select_events(dat_det, events, 'above_thresh', sel_value)
-        
-        events = within_duration(events, time, opts.duration)
-        events = _merge_close(dat_det, events, time, opts.min_interval)
-        events = remove_straddlers(events, time, s_freq)
+    dat_orig = asarray(dat_orig, dtype=float)
+    time = asarray(time, dtype=float)
+    if (dat_orig.ndim != 1 or time.shape != dat_orig.shape or
+            not isfinite(s_freq) or s_freq <= 0 or
+            not isfinite(time).all() or isinf(dat_orig).any()):
+        raise ValueError('Ray2015 requires a 1D signal, matching finite times, '
+                         'a positive sampling frequency and no infinite data')
+    if not allclose(diff(time), 1 / s_freq, rtol=1e-7, atol=1e-8 / s_freq):
+        raise ValueError('Ray2015 requires continuous sample times; use '
+                         'stage_periods/included instead of joining gaps')
 
-        power_peaks = peak_in_power(events, dat_orig, s_freq, opts.power_peaks)
+    periods, mask = _ray_selection(len(dat_orig), stage_periods, included)
+    if initial_event_start is not None:
+        if (isinstance(initial_event_start, (bool, bool_)) or
+                not isinstance(initial_event_start, Integral) or
+                not 0 <= initial_event_start < len(dat_orig)):
+            raise ValueError('initial_event_start must be a valid sample index')
+    low, high = opts.frequency
+    if not 0 < low < high < s_freq / 2:
+        raise ValueError('Ray2015 frequency limits must increase below Nyquist')
+    duration = (opts.duration[0], MAX_DURATION if opts.duration[1] is None
+                else opts.duration[1])
+    reset = opts.sel_thresh if opts.reset_thresh is None else opts.reset_thresh
+    limits = [duration[0], duration[1], opts.det_thresh, opts.sel_thresh,
+              reset, opts.min_interval]
+    if (not isfinite(limits).all() or not 0 <= duration[0] < duration[1] or
+            opts.det_thresh <= 0 or min(opts.sel_thresh, reset,
+                                       opts.min_interval) < 0):
+        raise ValueError('Ray2015 thresholds, duration and peak distance '
+                         'must be finite and within their valid ranges')
+
+    power = _ray_envelope(dat_orig, s_freq, opts.cdemod)
+    dat_det = _ray_normalize(power, periods, mask)
+    intervals = _ray_threshold(dat_det, s_freq, duration, opts.det_thresh,
+                               opts.sel_thresh, reset, opts.min_interval,
+                               initial_event_start)
+    events = asarray([(start, start + nanargmax(dat_det[start:end]), end)
+                      for start, end in intervals], dtype=int).reshape(-1, 3)
+    if len(events):
+        peaks = peak_in_power(events, dat_orig, s_freq, opts.power_peaks)
         powers = power_in_band(events, dat_orig, s_freq, opts.frequency)
-        sp_in_chan = make_spindles(events, power_peaks, powers, dat_det,
-                                   dat_orig, time, s_freq)
-
+        spindles = make_spindles(events, peaks, powers, dat_det, dat_orig,
+                                 time, s_freq)
     else:
-        lg.info('No spindle found')
-        sp_in_chan = []
+        spindles = []
+    samples = int(sum(mask))
+    values = {'det_value_lo': opts.det_thresh, 'sel_value': opts.sel_thresh,
+              'reset_value': reset, 'reference_commit': RAY_REFERENCE_COMMIT,
+              'normalization': 'per_stage_period_sample_sd',
+              'normalization_periods': periods.tolist(),
+              'included_samples': samples,
+              'raw_nan_samples': int(sum(isnan(dat_orig))),
+              'validation': 'independent MATLAB parity pending'}
+    density = len(spindles) * s_freq * 30 / samples if samples else 0.
+    return spindles, values, density
 
-    values = {'det_value_lo': det_value, 'sel_value': sel_value}
 
-    density = len(sp_in_chan) * s_freq * 30 / len(dat_orig)
+def _ray_selection(length, stage_periods, included):
+    """Validate sample coordinates without inventing stage or gap boundaries."""
+    if stage_periods is None:
+        periods = asarray([(0, length)], dtype=int)
+    else:
+        periods = asarray(stage_periods)
+        if periods.size == 0:
+            periods = empty((0, 2), dtype=int)
+        if (periods.ndim != 2 or periods.shape[1] != 2 or
+                periods.dtype.kind not in 'iu' or (periods[:, 0] < 0).any() or
+                (periods[:, 1] > length).any() or
+                (periods[:, 1] <= periods[:, 0]).any() or
+                (periods[1:, 0] < periods[:-1, 1]).any()):
+            raise ValueError('stage_periods must be sorted, nonoverlapping '
+                             'integer sample ranges within the signal')
+    if included is None:
+        included = ones(length, dtype=bool)
+    else:
+        included = asarray(included)
+        if included.shape != (length,) or included.dtype.kind != 'b':
+            raise ValueError('included must be a boolean mask matching samples')
+    mask = zeros(length, dtype=bool)
+    for start, end in periods:
+        mask[start:end] = included[start:end]
+    return periods, mask
 
-    return sp_in_chan, values, density
+
+def _ray_envelope(dat, s_freq, settings):
+    """Author CD power, fractional triangle and clamped smoothing endpoints."""
+    center = settings['freq']
+    bandwidth = settings['bandwidth']
+    order = settings['order']
+    if (not isfinite([center, bandwidth]).all() or
+            not 0 < center < s_freq / 2 or not 0 < bandwidth < s_freq or
+            isinstance(order, (bool, bool_)) or
+            not isinstance(order, Integral) or order < 1):
+        raise ValueError('Invalid Ray2015 complex-demodulation settings')
+    b, a = butter(order, bandwidth / s_freq, btype='lowpass')
+    padding = 3 * (max(len(a), len(b)) - 1)
+    if len(dat) <= padding:
+        raise ValueError('Ray2015 input is shorter than filtfilt padding')
+    carrier = exp(-2j * pi * center * arange(len(dat)) / s_freq)
+    mixed = dat * carrier
+    mixed[isnan(mixed)] = 0
+    filtered = filtfilt(b, a, mixed, padtype='odd', padlen=padding)
+    width = s_freq / center
+    descending = width - arange(int(floor(width)) + 1)
+    kernel = concatenate((descending[:0:-1], descending))
+    kernel /= sum(kernel)
+    smoothed = (convolve1d(filtered.real, kernel, mode='nearest') +
+                1j * convolve1d(filtered.imag, kernel, mode='nearest'))
+    return smoothed.real ** 2 + smoothed.imag ** 2
+
+
+def _ray_normalize(power, periods, included):
+    """Mask after filtering; normalize each stage period with sample SD."""
+    result = full(len(power), nan)
+    for start, end in periods:
+        valid = included[start:end] & isfinite(power[start:end])
+        selected = power[start:end][valid]
+        if not len(selected):
+            continue
+        scale = std(selected, ddof=1) if len(selected) > 1 else 0.
+        # MATLAB normalize returns NaN for zero-variance periods.
+        if scale == 0:
+            continue
+        result[start:end][valid] = maximum((selected - mean(selected)) / scale, 0)
+    return result
+
+
+def _ray_threshold(dat, s_freq, duration, threshold, onset, reset, delay,
+                   initial_event_start=None):
+    """Select peaks then extend to onset/reset, without close-event merging."""
+    _, properties = find_peaks(dat, height=threshold, plateau_size=(1, None))
+    candidates = properties['left_edges']  # MATLAB uses the first plateau point.
+    candidates = candidates[dat[candidates] > threshold]  # Strict MinPeakHeight.
+    priority = argsort(-dat[candidates], kind='mergesort')
+    distance = int(floor(delay * s_freq + .5))
+    available = ones(len(candidates), dtype=bool)
+    peaks = []
+    for index in priority:
+        if not available[index]:
+            continue
+        peak = int(candidates[index])
+        peaks.append(peak)
+        # Tallest-first suppression, including equal-distance candidates. Ties
+        # retain source order. These conventions await MATLAB parity testing.
+        left = searchsorted(candidates, peak - distance, side='left')
+        right = searchsorted(candidates, peak + distance, side='right')
+        available[left:right] = False
+    starts = flatnonzero(dat < onset)
+    stops = flatnonzero(dat < reset)
+    intervals = []
+    previous = initial_event_start
+    for peak in sorted(peaks):
+        left = searchsorted(starts, peak, side='right') - 1
+        right = searchsorted(stops, peak, side='left')
+        start = int(starts[left]) + 1 if left >= 0 else 0
+        end = int(stops[right]) if right < len(stops) else len(dat) - 1
+        if duration[0] * s_freq < end - start < duration[1] * s_freq:
+            if start != previous:
+                intervals.append((start, end))
+                previous = start
+    return sorted(set(intervals))
 
 
 def detect_Lacourse2018(dat_orig, s_freq, time, opts):

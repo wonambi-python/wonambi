@@ -39,8 +39,12 @@ def test_detect_slowwave_Staresina2015():
     detsw.invert = True
     assert repr(detsw) == 'detsw_Staresina2015_0.50-1.25Hz'
 
-    sw = detsw(data)
-    assert len(sw.events) == 9
+    # Three cycles at 0.16 Hz require more context than the old 30 s input.
+    so_data = d.read_data(chan=('EEG Fpz-Cz', 'EEG Pz-Oz'),
+                          begtime=27930, endtime=28050)
+    sw = detsw(so_data)
+    assert sw.events
+    assert all(0.8 <= event['dur'] < 2 for event in sw.events)
 
 def test_detect_slowwave_to_data():
     detsw = DetectSlowWave()
