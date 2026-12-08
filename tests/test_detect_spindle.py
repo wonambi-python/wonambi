@@ -49,9 +49,18 @@ def test_detect_Ray2015():
     detsp = DetectSpindle(method='Ray2015')
 
     sp = detsp(data)
-    assert len(sp.events) == 5
-    
-    
+
+    # Ray now follows author V3 rather than the previous moving-window method;
+    # the old fixed count is not a reference for the updated algorithm.
+    for values in sp.det_values:
+        assert values['normalization'] == 'per_stage_period_sample_sd'
+        assert values['det_value_lo'] == 2.3
+        assert values['included_samples'] == len(data.axis['time'][0])
+    for event in sp.events:
+        assert detsp.duration[0] < event['dur'] < detsp.duration[1]
+        assert event['start'] <= event['peak_time'] <= event['end']
+
+
 def test_detect_Lacourse2018():
     detsp = DetectSpindle(method='Lacourse2018')
 

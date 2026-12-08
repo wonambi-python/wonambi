@@ -3,8 +3,8 @@
 """
 from logging import getLogger
 from numpy import (argmin, concatenate, diff, hstack, logical_and, newaxis, 
-                   ones, percentile, roll, sign, sum, vstack, where, zeros)
-from scipy.signal import firwin, kaiserord, lfilter
+                   ones, percentile, sign, sum, vstack, where, zeros)
+from scipy.signal import filtfilt, firwin
 
 try:
     from PyQt5.QtCore import Qt
@@ -291,7 +291,7 @@ def detect_Ngo2015(dat_orig, s_freq, time, opts):
     return sw_in_chan
 
 def detect_Staresina2015(dat_orig, s_freq, time, opts):
-    """Slow wave detection based on Ngo et al., 2015.
+    """Slow wave detection based on Staresina et al., 2015.
 
     Parameters
     ----------
@@ -303,7 +303,7 @@ def detect_Staresina2015(dat_orig, s_freq, time, opts):
         vector with the time points for each sample
     opts : instance of 'DetectSlowWave'
         'lowpass' : dict
-            parameters for 'low_butter',
+            'freq' sets the upper band edge (default 1.25 Hz),
         'duration' : tuple of float
             min and max duration of SW
         'ptp_thresh' : float
@@ -324,21 +324,17 @@ def detect_Staresina2015(dat_orig, s_freq, time, opts):
 
     sw_in_chan = []
     
-    # Create a FIR filter
-    nyq_rate = s_freq / 2.0
-    width = 5.0/nyq_rate
-    N, beta = kaiserord(60.0, width)
-    cutoff = opts.lowpass['freq']
-    b = firwin(N, cutoff/nyq_rate, window=('kaiser', beta))
-    
-    # Filter the signal
-    fir = lfilter(b, 1.0, dat_orig)
-    
-    # Apply the phase shift correction
-    delay = int(-0.5 * (N-1))
-    dat_det = roll(fir, delay)
-    
-    #dat_det = transform_signal(dat_orig, s_freq, 'low_butter', opts.lowpass)
+    # Online Methods: 0.16-1.25 Hz two-pass FIR, order = three cycles
+    # at the low cutoff. firwin takes the number of taps (order + 1).
+    lowcut = 0.16
+    order = int(round(3 * s_freq / lowcut))
+    # The paper does not specify a window; use the standard Hamming design.
+    b = firwin(order + 1, (lowcut, opts.lowpass['freq']),
+               pass_zero=False, window='hamming', fs=s_freq)
+    # Forward/backward filtering is zero phase; no circular delay roll.
+    # Default filtfilt padding requires input longer than 3 * len(b).
+    dat_det = filtfilt(b, 1.0, dat_orig)
+
     idx_zx = find_zero_crossings(dat_det, xtype='pos_to_neg') 
     events = find_intervals(idx_zx, s_freq, opts.duration)
 
