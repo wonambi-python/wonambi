@@ -179,7 +179,7 @@ class Edf:
     def return_dat(self, chan, begsam, endsam):
         """Read data from an EDF file.
 
-        Reads channel by channel, and adjusts the values by calibration.
+        Read and calibrate the selected channels one record at a time.
 
         Parameters
         ----------
@@ -201,15 +201,27 @@ class Edf:
         dat = empty((len(chan), endsam - begsam))
         dat.fill(nan)
 
-        with self.filename.open('rb') as f:
+        # Adjacent full-rate channels form a single span in each EDF record.
+        counts = self.hdr['n_samples_per_record']
+        first = int(chan[0]) if len(chan) else -1
+        contiguous = first >= 0 and all(
+            ch == first + i and counts[ch] == self.max_smp
+            for i, ch in enumerate(chan))
 
+        with self.filename.open('rb') as f:
             for i_dat, blk, i_blk in _select_blocks(self.blocks, begsam, endsam):
-                dat_in_rec = self._read_record(f, blk, chan)
+                if contiguous:
+                    offset, _ = self._offset(blk, first)
+                    raw = _read_samples(f, offset, len(chan) * self.max_smp)
+                    dat_in_rec = raw.reshape(len(chan), self.max_smp)
+                else:
+                    dat_in_rec = self._read_record(f, blk, chan)
                 dat[:, i_dat[0]:i_dat[1]] = dat_in_rec[:, i_blk[0]:i_blk[1]]
 
-        # calibration
-        dat = ((dat.astype('float64') - self.dig_min[chan, newaxis]) *
-               self.gain[chan, newaxis] + self.phys_min[chan, newaxis])
+        # The output is already float64, so calibrate it in place.
+        dat -= self.dig_min[chan, newaxis]
+        dat *= self.gain[chan, newaxis]
+        dat += self.phys_min[chan, newaxis]
 
         return dat
 

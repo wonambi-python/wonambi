@@ -1,5 +1,7 @@
 """Small EDF reader tests that do not need the external test dataset."""
 from datetime import datetime
+from pathlib import Path
+from unittest.mock import call, patch
 
 from numpy import arange, array, nan, pad
 from numpy.testing import assert_array_equal
@@ -19,6 +21,22 @@ def recording(tmp_path):
     path = tmp_path / 'small.edf'
     write_edf(data, path, physical_max=32767)
     return Dataset(path), samples
+
+
+@mark.parametrize('indices', [[0, 1, 2, 3], [1, 2]])
+def test_edf_reads_adjacent_channels_together(recording, indices):
+    dataset, samples = recording
+    names = [dataset.header['chan_name'][i] for i in indices]
+    with dataset.filename.open('rb') as f:
+        with patch.object(Path, 'open', return_value=f), \
+                patch.object(f, 'seek', wraps=f.seek) as seek, \
+                patch.object(f, 'read', wraps=f.read) as read:
+            result = dataset.read_data(chan=names, begsam=3, endsam=9)
+
+    assert_array_equal(result.data[0], samples[indices, 3:9])
+    # Three records overlap the request. Do not fetch unselected channels.
+    assert seek.call_count <= 3
+    assert read.call_args_list == [call(len(indices) * 4 * 2)] * 3
 
 
 def test_edf_preserves_channel_order_and_padding(recording):
