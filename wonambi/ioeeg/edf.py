@@ -11,7 +11,7 @@ from fractions import Fraction
 from numpy import (abs,
                    asarray,
                    empty,
-                   fromfile,
+                   frombuffer,
                    iinfo,
                    ones,
                    max,
@@ -236,8 +236,7 @@ class Edf:
         for i_ch in chans:
             offset, n_smp_per_chan = self._offset(blk, i_ch)
 
-            f.seek(offset)
-            x = fromfile(f, count=n_smp_per_chan, dtype=EDF_FORMAT)
+            x = _read_samples(f, offset, n_smp_per_chan)
 
             ratio = self.max_smp / n_smp_per_chan
             if ratio.is_integer():
@@ -281,6 +280,17 @@ class Edf:
                 markers.append(m)
 
         return markers
+
+
+def _read_samples(f, offset, count):
+    """Read an exact span of samples, without broadcasting short reads."""
+    f.seek(offset)
+    n_bytes = count * N_BYTES
+    raw = f.read(n_bytes)
+    if len(raw) != n_bytes:
+        raise ValueError(f'Incomplete EDF data at byte {offset}: expected '
+                         f'{n_bytes} bytes, got {len(raw)}')
+    return frombuffer(raw, dtype=EDF_FORMAT)
 
 
 def write_edf(data, filename, subj_id='X X X X', physical_max=1000,
